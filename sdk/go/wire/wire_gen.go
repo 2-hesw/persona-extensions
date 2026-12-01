@@ -54,6 +54,7 @@ type Manifest struct {
 	// clients draw declared entry lists after opting in; other clients receive compatibility projections.
 	Configuration json.RawMessage `json:"configuration,omitempty"`
 	Secrets       []SecretSpec    `json:"secrets,omitempty"`
+	SetupGuide    *SetupGuideSpec `json:"setup_guide,omitempty"`
 	// The program checks a change of its settings or secrets before the hub saves it (settings.check).
 	SettingsCheck bool         `json:"settings_check,omitempty"`
 	Permissions   *Permissions `json:"permissions,omitempty"`
@@ -116,6 +117,28 @@ type ToolNPM struct {
 	Bin string `json:"bin,omitempty"`
 }
 
+// AuthMode: A sign-in flow the extension supports: steps (fields, device_code, qr) or loopback_oauth (client-owned
+// localhost HTTP callback).
+// A value this side does not know keeps its raw string and is not Valid.
+type AuthMode string
+
+const (
+	AuthModeSteps         AuthMode = "steps"
+	AuthModeLoopbackOauth AuthMode = "loopback_oauth"
+)
+
+// AuthModes are the values of AuthMode, in order.
+var AuthModes = []AuthMode{AuthModeSteps, AuthModeLoopbackOauth}
+
+// Valid reports whether v is one of AuthModes.
+func (v AuthMode) Valid() bool {
+	switch v {
+	case AuthModeSteps, AuthModeLoopbackOauth:
+		return true
+	}
+	return false
+}
+
 // AuthSpec: the extension signs in: its program answers auth.status, auth.step and auth.logout (docs "Sign-in
 // (auth)").
 type AuthSpec struct {
@@ -124,6 +147,8 @@ type AuthSpec struct {
 	// An extension_page (plugin_page) ui contribution: its own sign-in page for apps that do not know auth; apps that do
 	// leave it out of its pages.
 	Page string `json:"page,omitempty"`
+	// Sign-in flows the extension supports; absent means ["steps"].
+	Flows []AuthMode `json:"flows,omitempty"`
 }
 
 // UpgradeSpec: what the extension asks of the hub around an automatic upgrade (docs "Backup before an upgrade"). The
@@ -235,14 +260,33 @@ type SecretSpec struct {
 	Name        string `json:"name"`
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
-	Required    bool   `json:"required,omitempty"`
+	// Optional settings section, using the same vocabulary as configuration fields. An empty string is equivalent to
+	// omission.
+	Section  string `json:"section,omitempty"`
+	Required bool   `json:"required,omitempty"`
 	// last4: once set, the settings show its last four characters.
 	Hint json.RawMessage `json:"hint,omitempty"`
 }
 
+// SetupGuideSpec: plain-text instructions for setting up the extension, in the order its author declares.
+type SetupGuideSpec struct {
+	Title   string           `json:"title"`
+	Summary string           `json:"summary,omitempty"`
+	Steps   []SetupGuideStep `json:"steps"`
+}
+
+type SetupGuideStep struct {
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+	// An absolute HTTPS link with a host and no credentials, whitespace, or backslashes.
+	URL       string `json:"url,omitempty"`
+	LinkLabel string `json:"link_label,omitempty"`
+}
+
 // Permissions: A closed vocabulary: a permission the hub does not know fails the install.
 type Permissions struct {
-	Network []string `json:"network,omitempty"`
+	Browser *BrowserPermission `json:"browser,omitempty"`
+	Network []string           `json:"network,omitempty"`
 	// The old way: the hub's full token. With hub scopes, the scopes win.
 	HubAPI bool `json:"hub_api,omitempty"`
 	// The scopes of the hub's API it calls: its token opens their routes only.
@@ -268,6 +312,13 @@ type Permissions struct {
 	// printed by the Agent's own command) to complete them with the account it is signed in with. Needed by
 	// contributes.auth_relay.
 	AuthRelay bool `json:"auth_relay,omitempty"`
+}
+
+// BrowserPermission: sites the extension may open with browser.run. Exact HTTPS origins only: no user information,
+// path, query, fragment or host wildcard. Hubs normalize the scheme and host to lowercase, drop a trailing slash and
+// the default port 443. This does not grant network access to the extension's own program.
+type BrowserPermission struct {
+	Sites []string `json:"sites"`
 }
 
 // StoragePermission: default-deny installation-scoped business data, separate from credentials. Only declared logical
@@ -1066,18 +1117,20 @@ type RPCError struct {
 
 // Values of ErrorCode.
 const (
-	ErrorCodeNotInitialized   = "not_initialized"
-	ErrorCodeUnknownMethod    = "unknown_method"
-	ErrorCodeWrongProtocol    = "wrong_protocol"
-	ErrorCodeNoCapability     = "no_capability"
-	ErrorCodeNoContribution   = "no_contribution"
-	ErrorCodePermissionDenied = "permission_denied"
-	ErrorCodeTimeout          = "timeout"
-	ErrorCodeUnsupported      = "unsupported"
+	ErrorCodeNotInitialized              = "not_initialized"
+	ErrorCodeUnknownMethod               = "unknown_method"
+	ErrorCodeWrongProtocol               = "wrong_protocol"
+	ErrorCodeNoCapability                = "no_capability"
+	ErrorCodeNoContribution              = "no_contribution"
+	ErrorCodePermissionDenied            = "permission_denied"
+	ErrorCodeBrowserSiteDenied           = "browser_site_denied"
+	ErrorCodeBrowserSiteGuardUnavailable = "browser_site_guard_unavailable"
+	ErrorCodeTimeout                     = "timeout"
+	ErrorCodeUnsupported                 = "unsupported"
 )
 
 // ErrorCodes are the values of ErrorCode, in order.
-var ErrorCodes = []string{"not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "timeout", "unsupported"}
+var ErrorCodes = []string{"not_initialized", "unknown_method", "wrong_protocol", "no_capability", "no_contribution", "permission_denied", "browser_site_denied", "browser_site_guard_unavailable", "timeout", "unsupported"}
 
 // Method: methods of the base; every other method is <namespace>.<method>, the namespace an extension point's.
 const (
@@ -1110,10 +1163,41 @@ type AuthStatus struct {
 	ExpiresAt time.Time `json:"expires_at,omitzero"`
 }
 
-// AuthStepParams: auth.step: step "" starts over; values are the fields of the step before.
+// AuthPromptKind: what an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means
+// fields to fill.
+// A value this side does not know keeps its raw string and is not Valid.
+type AuthPromptKind string
+
+const (
+	AuthPromptKindDeviceCode    AuthPromptKind = "device_code"
+	AuthPromptKindQr            AuthPromptKind = "qr"
+	AuthPromptKindLoopbackOauth AuthPromptKind = "loopback_oauth"
+)
+
+// AuthPromptKinds are the values of AuthPromptKind, in order.
+var AuthPromptKinds = []AuthPromptKind{AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth}
+
+// Valid reports whether v is one of AuthPromptKinds.
+func (v AuthPromptKind) Valid() bool {
+	switch v {
+	case AuthPromptKindDeviceCode, AuthPromptKindQr, AuthPromptKindLoopbackOauth:
+		return true
+	}
+	return false
+}
+
+// AuthPromptState: opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback.
+// It is free text, not a closed set of values.
+type AuthPromptState string
+
+// AuthStepParams: auth.step: step "" starts over; values are the fields of the step before; callback_url is an
+// optional loopback HTTP callback URL offered by a client that supports loopback_oauth.
 type AuthStepParams struct {
 	Step   string            `json:"step"`
 	Values map[string]string `json:"values,omitempty"`
+	// Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
+	// http://[::1]:<port>/...) for loopback_oauth.
+	CallbackURL string `json:"callback_url,omitempty"`
 }
 
 type AuthField struct {
@@ -1124,21 +1208,25 @@ type AuthField struct {
 }
 
 // AuthPrompt: auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to
-// enter) or a QR code (url, scanned with another app), or done. For device_code and qr the app asks the same step
-// again (no values) every interval seconds.
+// enter), a QR code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state
+// checked on callback), or done. For device_code and qr the app asks the same step again (no values) every interval
+// seconds.
 type AuthPrompt struct {
 	Step   string      `json:"step,omitempty"`
 	Fields []AuthField `json:"fields,omitempty"`
-	// Empty: fields to fill; device_code; qr.
-	Kind      string    `json:"kind,omitempty"`
-	URL       string    `json:"url,omitempty"`
-	UserCode  string    `json:"user_code,omitempty"`
-	Interval  int       `json:"interval,omitempty"`
-	Hint      string    `json:"hint,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	Done      bool      `json:"done,omitempty"`
-	Account   string    `json:"account,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitzero"`
+	// Absent or empty: fields to fill; device_code; qr; loopback_oauth.
+	Kind AuthPromptKind `json:"kind,omitempty"`
+	URL  string         `json:"url,omitempty"`
+	// Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
+	// code.
+	State     AuthPromptState `json:"state,omitempty"`
+	UserCode  string          `json:"user_code,omitempty"`
+	Interval  int             `json:"interval,omitempty"`
+	Hint      string          `json:"hint,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Done      bool            `json:"done,omitempty"`
+	Account   string          `json:"account,omitempty"`
+	ExpiresAt time.Time       `json:"expires_at,omitzero"`
 }
 
 // SettingsCheckParams: settings.check (manifest settings_check): the configuration and secrets as a change would
@@ -3093,6 +3181,9 @@ type CardPart struct {
 // MessagingCapability: what a source supports (docs "3. Capabilities"). The apps show only what is supported; an
 // unknown one is ignored.
 const (
+	MessagingCapabilitySend              = "send"
+	MessagingCapabilityRead              = "read"
+	MessagingCapabilityReadOnly          = "read_only"
 	MessagingCapabilityAccounts          = "accounts"
 	MessagingCapabilityPinned            = "pinned"
 	MessagingCapabilityMentions          = "mentions"
@@ -3113,7 +3204,7 @@ const (
 )
 
 // MessagingCapabilities are the values of MessagingCapability, in order.
-var MessagingCapabilities = []string{"accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
+var MessagingCapabilities = []string{"send", "read", "read_only", "accounts", "pinned", "mentions", "attachments", "attachment_replies", "threads", "topics", "reactions", "read_receipts", "chat_pins", "profiles", "url_previews", "documents", "doc_comments", "posts", "edit_history", "translation"}
 
 // MessagingComposerMode: A message box mode besides plain (docs "7. Composer modes"): what is sent is handled by the
 // extension (encoded, sealed).
@@ -3904,10 +3995,12 @@ const (
 // ConnectorCapabilities are the values of ConnectorCapability, in order.
 var ConnectorCapabilities = []string{"status", "tools", "actions", "events", "inbox", "settle", "archive", "chats", "items", "login", "options", "threads", "snapshot", "group", "meta", "fallback", "machines", "recall", "history", "history_anchors", "catalog", "inbox_visibility"}
 
-// ConnectorState: connectorStatus.state. disabled is the hub's own (the user switched it off); a program never
-// answers it.
+// ConnectorState: connectorStatus.state. starting means the connector is starting up or preparing its runtime
+// environment (not ready yet, not broken; error may carry a short neutral progress sentence). disabled is the hub's
+// own (the user switched it off); a program never answers it.
 const (
 	ConnectorStateOk            = "ok"
+	ConnectorStateStarting      = "starting"
 	ConnectorStateNotConfigured = "not_configured"
 	ConnectorStateNotSignedIn   = "not_signed_in"
 	ConnectorStateNoPermission  = "no_permission"
@@ -3917,7 +4010,7 @@ const (
 )
 
 // ConnectorStates are the values of ConnectorState, in order.
-var ConnectorStates = []string{"ok", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"}
+var ConnectorStates = []string{"ok", "starting", "not_configured", "not_signed_in", "no_permission", "rate_limited", "error", "disabled"}
 
 // ConnectorScope: what changed (ConnectorChangedEvent.scope): the knowledge base's chats or items, or the inbox.
 // Another scope is dropped and logged.
@@ -4059,7 +4152,8 @@ type ConnectorStatus struct {
 	Account string `json:"account,omitempty"`
 	// Where the sign-in comes from.
 	Via string `json:"via,omitempty"`
-	// One sentence for people when state is not ok; never a secret.
+	// One sentence for people when state is not ok (a neutral progress or wait sentence for starting or rate_limited,
+	// rather than an error); never a secret.
 	Error string `json:"error,omitempty"`
 	// How to fix it, a step a sentence.
 	Guide []string `json:"guide,omitempty"`
@@ -9012,7 +9106,10 @@ var newDef = map[string]func() any{
 	"NodeRuntime":                   func() any { return new(NodeRuntime) },
 	"NodePermissions":               func() any { return new(NodePermissions) },
 	"SecretSpec":                    func() any { return new(SecretSpec) },
+	"SetupGuideSpec":                func() any { return new(SetupGuideSpec) },
+	"SetupGuideStep":                func() any { return new(SetupGuideStep) },
 	"Permissions":                   func() any { return new(Permissions) },
+	"BrowserPermission":             func() any { return new(BrowserPermission) },
 	"StoragePermission":             func() any { return new(StoragePermission) },
 	"Contributes":                   func() any { return new(Contributes) },
 	"SkillItem":                     func() any { return new(SkillItem) },
